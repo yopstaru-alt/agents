@@ -4,7 +4,7 @@
 say() { printf '%s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-ensure_dir() { mkdir -p "$1"; }
+ensure_dir() { local d; for d in "$@"; do mkdir -p "$d"; done; }
 
 oc_dir() { printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/opencode"; }
 
