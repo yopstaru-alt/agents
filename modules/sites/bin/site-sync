@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# site-sync — pull, build and report for the Hugo sites.
+# Commands: status | pull | publish "message"
+set -uo pipefail
+
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG="${SITE_SYNC_CONFIG:-$HOME/.config/site-sync/config}"
+
+SITES_ROOT="$HOME/sites"
+PROJECTS=(rnbo-space c-t-space)
+HUGO_BIN="${HUGO_BIN:-hugo}"
+NOTIFY=1
+STATE_DIR="$HOME/.local/state/site-sync"
+
+if [ -f "$CONFIG" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG"
+fi
+
+mkdir -p "$STATE_DIR" 2>/dev/null || true
+LOG="$STATE_DIR/sync.log"
+LAST="$STATE_DIR/last-report.txt"
+LOCKDIR="$STATE_DIR/lock"
+
+QUIET=0
+CMD="${1:-status}"
+[ $# -gt 0 ] && shift
+
+usage() {
+  cat <<EOF
+usage: $(basename "$0") <status|pull|publish|doctor> [options]
+
+  status            show state of every project (fetches from origin)
+  pull              fast-forward from origin, rebuild, report
+  publish "msg"     build, commit and push local changes
+  doctor            full health check: config, repos, timer, logs, agent
+
+options:
+  --quiet           no stdout, only log/report/notification
+EOF
+}
+
+case "$CMD" in
+  status|pull|publish|doctor) ;;
+  -h|--help|help) usage; exit 0 ;;
+  *) echo "unknown command: $CMD" >&2; usage >&2; exit 1 ;;
+esac
+
+MSG=""
+for arg in "$@"; do
+  case "$arg" in
+    --quiet) QUIET=1 ;;
+    *) [ -z "$MSG" ] && MSG="$arg" ;;
+  esac
+done
+
+say() { [ "$QUIET" -eq 0 ] && printf '%s\n' "$*"; }
+logline() { printf '%s\n' "$*" >>"$LOG"; }
+
+notify() {
+  local msg="$1"
+  [ "${NOTIFY:-1}" = "1" ] || return 0
+  if command -v osascript >/dev/null 2>&1; then
+    osascript -e "display notification \"${msg//\"/\\\"}\" with title \"site-sync\"" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "site-sync" "$msg" >/dev/null 2>&1 || true
+  fi
+}
+
+acquire_lock() {
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    local pid
+    pid="$(cat "$LOCKDIR/pid" 2>/dev/null || true)"
+    if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+      say "site-sync: already running (pid $pid)"
+      exit 0
+    fi
+    rm -rf "$LOCKDIR"
+    mkdir "$LOCKDIR" 2>/dev/null || exit 1
+  fi
+  echo $$ >"$LOCKDIR/pid"
+  trap 'rm -rf "$LOCKDIR"' EXIT
+}
+
+build_project() {
+  local dir="$1" out
+  if ! command -v "$HUGO_BIN" >/dev/null 2>&1; then
+    BUILD_STATE="hugo-missing"
+    BUILD_DETAIL=""
+    return 1
+  fi
+  out="$(cd "$dir" && "$HUGO_BIN" --minify --cleanDestinationDir 2>&1)"
+  if [ $? -ne 0 ]; then
+    BUILD_STATE="FAIL"
+    BUILD_DETAIL="$(printf '%s' "$out" | tail -2 | tr '\n' ' ')"
+    return 1
+  fi
+  BUILD_STATE="ok"
+  BUILD_DETAIL=""
+  return 0
+}
+
+acquire_lock
+
+if [ "$CMD" = "doctor" ]; then
+  printf '== site-sync doctor ==\n'
+  if [ -f "$CONFIG" ]; then
+    printf 'config:   %s\n' "$CONFIG"
+  else
+    printf 'config:   defaults (no %s)\n' "$CONFIG"
+  fi
+  printf 'sites:    %s\n' "$SITES_ROOT"
+  printf 'projects: %s\n' "${PROJECTS[*]}"
+  if command -v "$HUGO_BIN" >/dev/null 2>&1; then
+    printf 'hugo:     %s\n' "$("$HUGO_BIN" version | cut -d' ' -f1-2)"
+  else
+    printf 'hugo:     MISSING (%s)\n' "$HUGO_BIN"
+  fi
+  GH_OUT="$(ssh -o BatchMode=yes -o ConnectTimeout=8 -T git@github.com 2>&1 || true)"
+  if printf '%s' "$GH_OUT" | grep -q "successfully authenticated"; then
+    printf 'github:   authenticated (%s)\n' "$(printf '%s' "$GH_OUT" | sed -n 's/^Hi \([^!]*\)!.*/\1/p')"
+  else
+    printf 'github:   NOT authenticated\n'
+  fi
+
+  printf '\n== projects ==\n'
+  for name in "${PROJECTS[@]}"; do
+    dir="$SITES_ROOT/$name"
+    if [ ! -d "$dir/.git" ]; then
+      printf '%-14s MISSING\n' "$name"
+      continue
+    fi
+    branch="$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
+    last="$(git -C "$dir" log --oneline -1 2>/dev/null | cut -c1-8)"
+    dirty="$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+    git -C "$dir" fetch -q origin 2>/dev/null || true
+    behind="$(git -C "$dir" rev-list --count "HEAD..origin/$branch" 2>/dev/null || echo '?')"
+    ahead="$(git -C "$dir" rev-list --count "origin/$branch..HEAD" 2>/dev/null || echo '?')"
+    if [ -d "$dir/public" ]; then
+      pub="$(find "$dir/public" -type f | wc -l | tr -d ' ') files"
+    else
+      pub="missing"
+    fi
+    printf '%-14s %-9s %-8s dirty=%-2s behind=%-2s ahead=%-2s public=%s\n' \
+      "$name" "$branch" "$last" "$dirty" "$behind" "$ahead" "$pub"
+  done
+
+  printf '\n== timer ==\n'
+  if [ "$(uname -s)" = "Darwin" ]; then
+    launchctl print "gui/$(id -u)/com.yopstaru.site-sync" 2>/dev/null \
+      | grep -E 'state =|last exit code' | sed 's/^[[:space:]]*/  /' || echo "  not loaded"
+  else
+    crontab -l 2>/dev/null | grep '# site-sync' | sed 's/^/  /' || echo "  no cron entry"
+  fi
+
+  printf '\n== opencode ==\n'
+  for f in "$HOME/.config/opencode/agents/site/sync.md" \
+           "$HOME/.config/opencode/commands/site/sync.md" \
+           "$HOME/.config/opencode/commands/site/status.md" \
+           "$HOME/.config/opencode/commands/site/publish.md"; do
+    if [ -f "$f" ]; then printf '  ok  %s\n' "$f"; else printf '  --  %s\n' "$f"; fi
+  done
+
+  printf '\n== last report ==\n'
+  if [ -f "$LAST" ]; then sed 's/^/  /' "$LAST"; else echo "  no report yet"; fi
+  printf '\n== log tail ==\n'
+  if [ -f "$LOG" ]; then tail -n 5 "$LOG" | sed 's/^/  /'; else echo "  empty"; fi
+  exit 0
+fi
+
+TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
+REPORT="[$TIMESTAMP] $CMD"
+NOTIFY_FLAG=0
+OVERALL=0
+ROWS=""
+
+for name in "${PROJECTS[@]}"; do
+  dir="$SITES_ROOT/$name"
+
+  if [ ! -d "$dir/.git" ]; then
+    ROWS+="$(printf '%-14s %-26s %-9s %s' "$name" "MISSING" "-" "-")"$'\n'
+    OVERALL=1
+    continue
+  fi
+
+  branch="$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
+  last="$(git -C "$dir" log --oneline -1 2>/dev/null | cut -c1-8)"
+  dirty_before="$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+  state=""
+  fetch_ok=1
+  git -C "$dir" fetch -q origin 2>/dev/null || fetch_ok=0
+  behind=0
+  ahead=0
+  if [ "$fetch_ok" -eq 1 ]; then
+    behind="$(git -C "$dir" rev-list --count "HEAD..origin/$branch" 2>/dev/null || echo 0)"
+    ahead="$(git -C "$dir" rev-list --count "origin/$branch..HEAD" 2>/dev/null || echo 0)"
+  else
+    state="no-network"
+  fi
+
+  case "$CMD" in
+    status)
+      if [ -n "$state" ]; then
+        :
+      elif [ "$ahead" -gt 0 ] && [ "$behind" -gt 0 ]; then
+        state="DIVERGED +$ahead/-$behind"; OVERALL=2
+      elif [ "$behind" -gt 0 ]; then
+        state="behind $behind"
+      elif [ "$ahead" -gt 0 ]; then
+        state="ahead $ahead"
+      else
+        state="up-to-date"
+      fi
+      BUILD_STATE=""
+      ;;
+    pull)
+      if [ "$fetch_ok" -eq 0 ]; then
+        state="no-network"; OVERALL=1
+      elif [ "$ahead" -gt 0 ] && [ "$behind" -gt 0 ]; then
+        state="DIVERGED +$ahead/-$behind"; OVERALL=2
+      elif [ "$behind" -gt 0 ]; then
+        if git -C "$dir" pull -q --ff-only origin "$branch" 2>/dev/null; then
+          state="pulled $behind"; NOTIFY_FLAG=1; last="$(git -C "$dir" log --oneline -1 | cut -c1-8)"
+        else
+          state="DIVERGED (pull failed)"; OVERALL=2
+        fi
+      elif [ "$ahead" -gt 0 ]; then
+        state="local +$ahead (not pushed)"
+      else
+        state="up-to-date"
+      fi
+      build_project "$dir" || OVERALL=1
+      dirty_after="$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+      [ "$dirty_after" -gt 0 ] && state="$state; dirty $dirty_after" && NOTIFY_FLAG=1
+      [ "$BUILD_STATE" = "FAIL" ] && NOTIFY_FLAG=1
+      [ "$BUILD_STATE" = "hugo-missing" ] && NOTIFY_FLAG=1
+      ;;
+    publish)
+      if [ -z "$MSG" ]; then
+        echo "publish requires a commit message" >&2
+        exit 1
+      fi
+      if ! build_project "$dir"; then state="build $BUILD_STATE"; OVERALL=1; NOTIFY_FLAG=1
+      elif [ -z "$(git -C "$dir" status --porcelain)" ]; then
+        state="no changes"
+      else
+        git -C "$dir" add -A
+        if git -C "$dir" commit -q -m "$MSG"; then
+          if git -C "$dir" push -q origin "$branch"; then
+            state="pushed"; NOTIFY_FLAG=1; last="$(git -C "$dir" log --oneline -1 | cut -c1-8)"
+          else
+            state="commit ok, push FAILED"; OVERALL=1; NOTIFY_FLAG=1
+          fi
+        else
+          state="commit FAILED"; OVERALL=1; NOTIFY_FLAG=1
+        fi
+      fi
+      ;;
+  esac
+
+  [ "$dirty_before" -gt 0 ] && [ "$CMD" != "publish" ] && state="$state; dirty $dirty_before"
+  if [ "$BUILD_STATE" = "FAIL" ] || [ "$BUILD_STATE" = "hugo-missing" ]; then
+    build_col="$BUILD_STATE"
+  else
+    build_col="${BUILD_STATE:-—}"
+  fi
+
+  ROWS+="$(printf '%-14s %-30s %-9s %s' "$name" "$state" "$last" "$build_col")"$'\n'
+  [ -n "${BUILD_DETAIL:-}" ] && ROWS+="    $BUILD_DETAIL"$'\n'
+done
+
+REPORT+=$'\n'"$ROWS"
+printf '%s\n' "$REPORT" >"$LAST"
+logline "$REPORT"
+
+if [ "$QUIET" -eq 0 ]; then
+  printf '%s\n' "$REPORT"
+fi
+
+if [ "$NOTIFY_FLAG" -eq 1 ]; then
+  case "$CMD" in
+    pull)
+      if [ "$OVERALL" -ne 0 ]; then
+        notify "Есть проблемы: откройте last-report.txt"
+      else
+        notify "Изменения подтянуты и собраны"
+      fi
+      ;;
+    publish)
+      [ "$OVERALL" -eq 0 ] && notify "Изменения отправлены в GitHub" || notify "Публикация завершилась с ошибкой"
+      ;;
+  esac
+fi
+
+exit "$OVERALL"
