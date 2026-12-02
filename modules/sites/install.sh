@@ -69,6 +69,17 @@ backup_then_remove "$OC/agents/site-sync.md"
 backup_then_remove "$OC/commands/sync.md"
 backup_then_remove "$OC/commands/sync-status.md"
 
+# --- OpenCode skills ----------------------------------------------------
+for skill in "$MODULE"/skills/*/; do
+  [ -d "$skill" ] || continue
+  sname="$(basename "$skill")"
+  for f in "$skill"/SKILL.md "$skill"/references/*.md; do
+    [ -f "$f" ] || continue
+    rel="${f#"$skill"/}"
+    link_or_copy "$f" "$OC/skills/$sname/$rel"
+  done
+done
+
 # --- Config -------------------------------------------------------------
 if [ -f "$CONFIG" ]; then
   say "config: $CONFIG exists"

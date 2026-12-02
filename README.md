@@ -15,6 +15,7 @@ agents/
       bin/site-sync
       agents/site/sync.md
       commands/site/*.md
+      skills/typography-validation/   # навык «Валидация типографики»
       README.md
   templates/module/       # заготовка нового модуля
 ```

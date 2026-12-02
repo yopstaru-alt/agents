@@ -7,6 +7,7 @@ Hugo-сайты `rnbo.space` и `c-t.space`.
 - `site-sync` → `~/.local/bin/site-sync`
 - агент `site/sync` → `~/.config/opencode/agents/site/sync.md`
 - команды `/site/sync`, `/site/status`, `/site/publish`
+- навык `typography-validation` → `~/.config/opencode/skills/typography-validation/`
 - конфиг `~/.config/site-sync/config` (если ещё нет)
 - клоны в `~/sites/` (если ещё нет)
 - по желанию — таймер каждые 15 минут
